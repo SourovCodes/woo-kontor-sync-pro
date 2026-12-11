@@ -178,7 +178,15 @@ class ChangesOnlyTest extends WP_UnitTestCase {
 			),
 			false
 		);
-		$this->record( '2026-12-10T14:26:21.83' );
+
+		/*
+		 * Pinned rather than left to record()'s default, which reads time() when it runs. The
+		 * assertion at the end would otherwise read the clock a second time, and fail whenever
+		 * the test crossed a second boundary in between.
+		 */
+		$full_at = time() - HOUR_IN_SECONDS;
+
+		$this->record( '2026-12-10T14:26:21.83', $full_at );
 
 		$untouched = $this->synced_product( 'DUS100001', 1000 );
 		$since     = '2026-12-09T14:26:21';
@@ -212,7 +220,7 @@ class ChangesOnlyTest extends WP_UnitTestCase {
 		$state = ProductSync::changes_state();
 
 		$this->assertSame( '2026-12-11T09:00:00.5', $state['since'] );
-		$this->assertSame( time() - HOUR_IN_SECONDS, $state['full_at'] );
+		$this->assertSame( $full_at, $state['full_at'] );
 	}
 
 	/**
