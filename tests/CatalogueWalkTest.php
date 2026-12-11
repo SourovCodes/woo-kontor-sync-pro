@@ -122,6 +122,7 @@ class CatalogueWalkTest extends WP_UnitTestCase {
 				'skip'    => 200,
 				'run'     => $run,
 				'attempt' => 2,
+				'since'   => '',
 			),
 			$queued->get_args()
 		);

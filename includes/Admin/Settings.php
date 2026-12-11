@@ -444,16 +444,24 @@ class Settings {
 	/**
 	 * Allowed intervals for the product sync.
 	 *
+	 * The sub-daily choices exist because a scheduled run between full walks reads only
+	 * what Kontor has changed — one request and a handful of writes — so running it
+	 * every fifteen minutes is what makes an edit in the ERP reach the shop the same
+	 * morning. See ProductSync::changes_since().
+	 *
 	 * @return array Map of seconds to label.
 	 */
 	public static function product_sync_intervals() {
 		return array(
-			self::INTERVAL_NEVER => __( 'Never — only when run manually', 'woo-kontor-sync-pro' ),
-			DAY_IN_SECONDS       => __( 'Once a day', 'woo-kontor-sync-pro' ),
-			7 * DAY_IN_SECONDS   => __( 'Every 7 days', 'woo-kontor-sync-pro' ),
-			14 * DAY_IN_SECONDS  => __( 'Every 14 days', 'woo-kontor-sync-pro' ),
-			21 * DAY_IN_SECONDS  => __( 'Every 21 days', 'woo-kontor-sync-pro' ),
-			30 * DAY_IN_SECONDS  => __( 'Every 30 days', 'woo-kontor-sync-pro' ),
+			self::INTERVAL_NEVER   => __( 'Never — only when run manually', 'woo-kontor-sync-pro' ),
+			15 * MINUTE_IN_SECONDS => __( 'Every 15 minutes', 'woo-kontor-sync-pro' ),
+			HOUR_IN_SECONDS        => __( 'Every hour', 'woo-kontor-sync-pro' ),
+			6 * HOUR_IN_SECONDS    => __( 'Every 6 hours', 'woo-kontor-sync-pro' ),
+			DAY_IN_SECONDS         => __( 'Once a day', 'woo-kontor-sync-pro' ),
+			7 * DAY_IN_SECONDS     => __( 'Every 7 days', 'woo-kontor-sync-pro' ),
+			14 * DAY_IN_SECONDS    => __( 'Every 14 days', 'woo-kontor-sync-pro' ),
+			21 * DAY_IN_SECONDS    => __( 'Every 21 days', 'woo-kontor-sync-pro' ),
+			30 * DAY_IN_SECONDS    => __( 'Every 30 days', 'woo-kontor-sync-pro' ),
 		);
 	}
 
@@ -2516,6 +2524,9 @@ class Settings {
 						(int) $settings['product_sync_interval']
 					);
 					?>
+					<p class="description">
+						<?php echo esc_html__( 'On a schedule shorter than a day, runs read only the articles Kontor has changed since the last run, so a frequent schedule is cheap. The whole catalogue is still read once a week, after a plugin update or a change to the shop type, manufacturer filter or import requirements, and whenever Run now is pressed — only those runs draft products Kontor no longer lists. A daily or longer schedule reads the whole catalogue every time.', 'woo-kontor-sync-pro' ); ?>
+					</p>
 				</td>
 			</tr>
 			<tr>

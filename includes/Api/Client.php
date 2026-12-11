@@ -154,13 +154,19 @@ class Client {
 	 * a wholesale shop is deliberately requested with the retail list. See
 	 * ProductSync::request_shoptype().
 	 *
+	 * `$since` asks only for articles whose `Updatedatum` is at or after it. Kontor
+	 * compares in its own clock, has no timezone on either side, and silently ignores a
+	 * value it cannot parse — answering with the whole catalogue — so the caller checks
+	 * the rows rather than trusting the filter. `totalCount` ignores it too.
+	 *
 	 * @param int         $skip          Number of records to skip.
 	 * @param int         $take          Page size, capped at MAX_PAGE_SIZE.
 	 * @param string|null $shoptype      Optional shop type override.
 	 * @param array       $manufacturers Manufacturer IDs to restrict the catalogue to; empty for all.
+	 * @param string      $since         Kontor datetime ("2026-12-10T14:26:21"); empty for every article.
 	 * @return array|WP_Error Array with "data" and "meta" keys, or WP_Error on failure.
 	 */
-	public function fetch_products( $skip = 0, $take = self::PRODUCT_PAGE_SIZE, $shoptype = null, array $manufacturers = array() ) {
+	public function fetch_products( $skip = 0, $take = self::PRODUCT_PAGE_SIZE, $shoptype = null, array $manufacturers = array(), $since = '' ) {
 		if ( null === $shoptype ) {
 			$shoptype = isset( $this->settings['shoptype'] ) ? (string) $this->settings['shoptype'] : 'B2B';
 		}
@@ -174,6 +180,10 @@ class Client {
 		 */
 		if ( ! empty( $manufacturers ) ) {
 			$filter['herstellerids'] = implode( ',', array_map( 'strval', $manufacturers ) );
+		}
+
+		if ( '' !== (string) $since ) {
+			$filter['updatefrom'] = (string) $since;
 		}
 
 		return $this->search(

@@ -7,6 +7,8 @@
 
 namespace WooKontorSync\Sync;
 
+use DateTimeImmutable;
+use DateTimeZone;
 use Exception;
 use WC_Product_Simple;
 use WooKontorSync\Admin\Settings;
@@ -310,6 +312,48 @@ class ProductSync {
 	const CATALOGUE_SHRINK_LIMIT = 0.3;
 
 	/**
+	 * Option recording where the last completed run left Kontor's change log.
+	 *
+	 * Holds the newest `Updatedatum` a completed run saw, when the last full walk
+	 * finished, and the settings it was made under. Its own option for the reason
+	 * CATALOGUE_OPTION is: a measurement, not a choice, and a settings save must not
+	 * rewrite it.
+	 */
+	const CHANGES_OPTION = 'woo_kontor_sync_changes';
+
+	/**
+	 * How long a shop may go on reading changes alone before the whole catalogue is read again.
+	 *
+	 * A changes-only run cannot draft anything, because an article missing from it has
+	 * simply not changed — so an article Kontor stops listing is only noticed by a full
+	 * walk. Nor does every change move `Updatedatum`: stock does not, and whether a
+	 * price-list change does is not established. A week bounds how long either can go
+	 * unseen. Filterable through woo_kontor_sync_full_walk_every.
+	 */
+	const FULL_WALK_EVERY = WEEK_IN_SECONDS;
+
+	/**
+	 * How far before the newest change already seen a changes-only run starts reading.
+	 *
+	 * Kontor's timestamps carry no timezone, so the watermark is compared in Kontor's
+	 * own clock and never against this server's — but an article changed while a run
+	 * was walking can still be stamped earlier than the newest one that run read. A day
+	 * of overlap costs a few dozen rows that the change hash then skips, and nothing
+	 * Kontor records is lost to a clock or a race.
+	 */
+	const CHANGES_OVERLAP = DAY_IN_SECONDS;
+
+	/**
+	 * What a Kontor datetime looks like.
+	 *
+	 * Measured with no timezone and a fraction of up to three digits. A suffix and a
+	 * longer fraction are accepted as well, so that Kontor starting to send either does
+	 * not turn every scheduled run into a full walk; kontor_datetime() strips the
+	 * suffix, and the day of overlap absorbs the hour or two that could shift.
+	 */
+	const KONTOR_DATETIME = '/^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?)(?:Z|[+-]\d{2}:?\d{2})?$/';
+
+	/**
 	 * Seconds to wait for one image download.
 	 *
 	 * WordPress defaults to 300, and media_sideload_image() offers no way to shorten
@@ -334,6 +378,18 @@ class ProductSync {
 	 * would consider reasonable.
 	 */
 	const IMAGE_CONCURRENCY = 4;
+
+	/**
+	 * How many images the last resolve_images() call kept from an outdated copy.
+	 *
+	 * An image the host has replaced, whose new version then could not be fetched,
+	 * keeps its old copy on the product rather than leaving a hole in the gallery. The
+	 * set is still not right, so import_images() must not stamp the hash over it, or
+	 * the new picture would never be asked for again.
+	 *
+	 * @var int
+	 */
+	protected $outdated_kept = 0;
 
 	/**
 	 * Plugin settings.
@@ -415,9 +471,14 @@ class ProductSync {
 	/**
 	 * Begin a run.
 	 *
+	 * A scheduled run reads only what Kontor has changed when changes_since() allows
+	 * it; Run now and the REST trigger always read the whole catalogue, because they
+	 * are what somebody reaches for when the shop looks wrong.
+	 *
+	 * @param bool $full Whether to read the whole catalogue regardless.
 	 * @return void
 	 */
-	public function start() {
+	public function start( $full = false ) {
 		// Two concurrent runs would fight over the same products, double-count, and
 		// leave the totals meaningless.
 		if ( Status::is_running( self::JOB ) ) {
@@ -439,7 +500,12 @@ class ProductSync {
 			return;
 		}
 
-		$run = Status::start( self::JOB );
+		$run   = Status::start( self::JOB );
+		$since = $full ? '' : $this->changes_since();
+
+		if ( '' !== $since ) {
+			$this->log( 'info', sprintf( 'Product sync reading only the articles Kontor changed since %s.', $since ) );
+		}
 
 		Scheduler::chain(
 			Scheduler::ACTION_SYNC_PRODUCTS_PAGE,
@@ -447,8 +513,272 @@ class ProductSync {
 				'skip'    => 0,
 				'run'     => $run,
 				'attempt' => 1,
+				'since'   => $since,
 			)
 		);
+	}
+
+	/**
+	 * Where a changes-only run should start reading, or empty for a full walk.
+	 *
+	 * A full walk is the only kind of run that can draft or trash, so it is what this
+	 * falls back to whenever there is any doubt: the schedule is daily or longer, no
+	 * completed run has recorded a watermark yet, the last full walk started longer
+	 * than FULL_WALK_EVERY ago, a different plugin version made it, or the settings
+	 * that decide which articles arrive and what is written about them have changed
+	 * since it. Widening the manufacturer filter, for one, brings in articles that
+	 * have not changed at all, and a changes-only run would never see them.
+	 *
+	 * @return string Kontor datetime to pass as updatefrom, or an empty string.
+	 */
+	protected function changes_since() {
+		$state = self::changes_state();
+
+		if ( '' === $state['since'] ) {
+			return '';
+		}
+
+		/*
+		 * Only on a schedule shorter than a day. A shop that runs the product sync daily
+		 * or less often has been getting a full walk every run — drafting what Kontor
+		 * dropped and picking up changes that do not move Updatedatum overnight — and a
+		 * week of changes-only runs in their place would quietly take both away. The
+		 * mode exists to make frequent schedules cheap, not to thin out infrequent ones.
+		 */
+		$interval = isset( $this->settings['product_sync_interval'] ) ? (int) $this->settings['product_sync_interval'] : 0;
+
+		if ( $interval <= 0 || $interval >= DAY_IN_SECONDS ) {
+			return '';
+		}
+
+		/**
+		 * Filters how often the product sync reads the whole catalogue.
+		 *
+		 * Runs in between read only the articles Kontor has changed. Zero or less makes
+		 * every run a full walk, which is how the sync behaved before 0.35.0.
+		 *
+		 * @since 0.35.0
+		 *
+		 * @param int $seconds Longest time between full walks.
+		 */
+		$every = (int) apply_filters( 'woo_kontor_sync_full_walk_every', self::FULL_WALK_EVERY );
+
+		if ( $every <= 0 || time() - $state['full_at'] >= $every ) {
+			return '';
+		}
+
+		if ( $state['config'] !== $this->changes_config() ) {
+			return '';
+		}
+
+		return self::rewind( $state['since'], self::CHANGES_OVERLAP );
+	}
+
+	/**
+	 * A fingerprint of the settings a changes-only run cannot catch up with.
+	 *
+	 * Each of these changes what happens to articles that have *not* changed in
+	 * Kontor: which of them arrive, how they are priced, whether they are held back,
+	 * how they are filed, whether their images can be fetched. Only a full walk
+	 * reaches all of those, so a fingerprint that moved forces one.
+	 *
+	 * The plugin version is in it for the same reason. A release that changes what an
+	 * import writes — a field joining the change hash, a new meta — has always reached
+	 * the whole catalogue on the first run after the update, and changes-only runs
+	 * must not postpone that by a week.
+	 *
+	 * @return string Hash of the settings.
+	 */
+	protected function changes_config() {
+		$manufacturers = array_map( 'strval', $this->manufacturers() );
+		sort( $manufacturers );
+
+		return md5(
+			(string) wp_json_encode(
+				array(
+					$this->shoptype(),
+					$manufacturers,
+					Settings::categories_enabled( $this->settings ),
+					! empty( $this->settings['require_main_image'] ),
+					! empty( $this->settings[ Settings::REQUIRE_CATEGORY ] ),
+					isset( $this->settings['image_base_url'] ) ? trim( (string) $this->settings['image_base_url'] ) : '',
+					WKSYNC_VERSION,
+				)
+			)
+		);
+	}
+
+	/**
+	 * Where the last completed run left Kontor's change log.
+	 *
+	 * @return array Array with "since", "full_at", "config", "pending" and "run" keys.
+	 */
+	public static function changes_state() {
+		$stored = get_option( self::CHANGES_OPTION, array() );
+
+		if ( ! is_array( $stored ) ) {
+			$stored = array();
+		}
+
+		$since   = isset( $stored['since'] ) ? (string) $stored['since'] : '';
+		$pending = isset( $stored['pending'] ) ? (string) $stored['pending'] : '';
+
+		return array(
+			'since'   => self::kontor_datetime( $since ),
+			'full_at' => isset( $stored['full_at'] ) ? (int) $stored['full_at'] : 0,
+			'config'  => isset( $stored['config'] ) ? (string) $stored['config'] : '',
+			'pending' => self::kontor_datetime( $pending ),
+			'run'     => isset( $stored['run'] ) ? (int) $stored['run'] : 0,
+		);
+	}
+
+	/**
+	 * Note the newest change a page of articles carried, for the run reading it.
+	 *
+	 * Kept as "pending" and only promoted when the run completes. A run that fails
+	 * halfway has not read everything after the old watermark, so moving it would
+	 * skip the rest for good.
+	 *
+	 * @param int   $run  Run identifier.
+	 * @param array $rows Article rows from the API.
+	 * @return void
+	 */
+	protected function note_changes( $run, array $rows ) {
+		$state = self::changes_state();
+
+		if ( (int) $run !== $state['run'] ) {
+			$state['run']     = (int) $run;
+			$state['pending'] = '';
+		}
+
+		foreach ( $rows as $row ) {
+			$changed = self::kontor_datetime( $this->text( $row, 'Updatedatum', '' ) );
+
+			// Plain string comparison is right: the format is fixed-width up to the
+			// fraction, and a fraction compares correctly digit by digit.
+			if ( '' !== $changed && $changed > $state['pending'] ) {
+				$state['pending'] = $changed;
+			}
+		}
+
+		update_option( self::CHANGES_OPTION, $state, false );
+	}
+
+	/**
+	 * A Kontor datetime without any timezone suffix, or empty when it is not one.
+	 *
+	 * @param string $value Value from the feed or the stored state.
+	 * @return string Datetime as Kontor wrote it, minus any suffix.
+	 */
+	protected static function kontor_datetime( $value ) {
+		return preg_match( self::KONTOR_DATETIME, (string) $value, $matches ) ? $matches[1] : '';
+	}
+
+	/**
+	 * Move the watermark up to what a completed run read.
+	 *
+	 * Never down: an overlap re-read can see only older rows, and a full walk after an
+	 * edit to an article's history should not send the next run back over ground
+	 * already covered. A full walk also records when it finished and the settings it
+	 * ran under, which is what lets the runs after it read changes alone.
+	 *
+	 * **An article that failed to import in a changes-only run holds the watermark where
+	 * it was.** Its change is in the rows this run read, and moving past it would mean
+	 * nothing asks for it again until the next full walk. Held, the next run reads it
+	 * again — along with everything else since, which the change hash skips. A full walk
+	 * always moves on, or one article that can never be imported would pin the
+	 * watermark for good and every run after it would read further back.
+	 *
+	 * The full walk is stamped with when it *started*. The next scheduled run starts one
+	 * interval after this one did, so a stamp taken at the end would make "a week since
+	 * the last full walk" a week minus however long the walk took.
+	 *
+	 * @param bool $full   Whether the run that completed read the whole catalogue.
+	 * @param bool $failed Whether a changes-only run had an article fail to import.
+	 * @return void
+	 */
+	protected function promote_changes( $full, $failed = false ) {
+		$state = self::changes_state();
+
+		if ( ! $failed && $state['pending'] > $state['since'] ) {
+			$state['since'] = $state['pending'];
+		}
+
+		if ( $full ) {
+			$started = (int) Status::get( self::JOB )['started'];
+
+			$state['full_at'] = $started > 0 ? $started : time();
+			$state['config']  = $this->changes_config();
+
+			if ( '' === $state['since'] && ! $failed ) {
+				$this->log( 'warning', 'Product sync read the whole catalogue and found no usable Updatedatum, so every scheduled run will read the whole catalogue too.' );
+			}
+		}
+
+		$state['pending'] = '';
+		$state['run']     = 0;
+
+		update_option( self::CHANGES_OPTION, $state, false );
+	}
+
+	/**
+	 * A Kontor datetime moved back by some seconds, in the format updatefrom takes.
+	 *
+	 * Arithmetic in Kontor's own clock: both sides are read as UTC only so PHP does
+	 * no conversion, never because either is.
+	 *
+	 * @param string $datetime Kontor datetime.
+	 * @param int    $seconds  How far to go back.
+	 * @return string Datetime to the second, or an empty string when it cannot be read.
+	 */
+	protected static function rewind( $datetime, $seconds ) {
+		$datetime = self::kontor_datetime( $datetime );
+
+		if ( '' === $datetime ) {
+			return '';
+		}
+
+		try {
+			$moment = new DateTimeImmutable( substr( $datetime, 0, 19 ), new DateTimeZone( 'UTC' ) );
+		} catch ( Exception $exception ) {
+			return '';
+		}
+
+		return $moment->modify( sprintf( '-%d seconds', max( 0, (int) $seconds ) ) )->format( 'Y-m-d\TH:i:s' );
+	}
+
+	/**
+	 * Whether a changes-only page carries articles that had not changed.
+	 *
+	 * Kontor ignores an updatefrom it cannot parse and answers with the whole
+	 * catalogue, still reporting success. A changes-only run walking that would be a
+	 * full walk that cannot finalise — slow, harmless, and saying nothing. Any row
+	 * older than what was asked for, or without the column at all, means the filter
+	 * did not apply.
+	 *
+	 * @param array  $rows  Article rows from the API.
+	 * @param string $since The updatefrom that was sent.
+	 * @return bool True when the filter was not applied.
+	 */
+	protected function ignored_since( array $rows, $since ) {
+		foreach ( $rows as $row ) {
+			$changed = self::kontor_datetime( $this->text( $row, 'Updatedatum', '' ) );
+
+			if ( '' === $changed || $changed < $since ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Forget the change log, so the next run reads the whole catalogue.
+	 *
+	 * @return void
+	 */
+	public static function forget_changes() {
+		delete_option( self::CHANGES_OPTION );
 	}
 
 	/**
@@ -677,12 +1007,19 @@ class ProductSync {
 	 * another. The cost of all this is one extra request per run, to be told there is
 	 * nothing left.
 	 *
-	 * @param int $skip    Number of records already requested.
-	 * @param int $run     Run identifier.
-	 * @param int $attempt Which attempt at this page this is, counting from one.
+	 * A changes-only run carries the updatefrom it was started with on every page, and
+	 * ends without finalising. An action queued by a version before 0.35.0 arrives
+	 * without it and is the full walk it always was.
+	 *
+	 * @param int    $skip    Number of records already requested.
+	 * @param int    $run     Run identifier.
+	 * @param int    $attempt Which attempt at this page this is, counting from one.
+	 * @param string $since   Kontor datetime for a changes-only run; empty for a full walk.
 	 * @return void
 	 */
-	public function import_page( $skip, $run, $attempt = 1 ) {
+	public function import_page( $skip, $run, $attempt = 1, $since = '' ) {
+		$since = (string) $since;
+
 		if ( ! Status::is_current_run( self::JOB, $run ) ) {
 			$this->log( 'info', sprintf( 'Discarding product page at offset %d: run %d has been superseded.', $skip, $run ) );
 
@@ -718,16 +1055,16 @@ class ProductSync {
 			$tree = $categories->map();
 
 			if ( is_wp_error( $tree ) ) {
-				$this->retry_page( $skip, $run, $attempt, $tree, 'the category tree could not be read' );
+				$this->retry_page( $skip, $run, $attempt, $tree, 'the category tree could not be read', $since );
 
 				return;
 			}
 		}
 
-		$response = $this->client->fetch_products( $skip, Client::PRODUCT_PAGE_SIZE, $this->request_shoptype(), $this->manufacturers() );
+		$response = $this->client->fetch_products( $skip, Client::PRODUCT_PAGE_SIZE, $this->request_shoptype(), $this->manufacturers(), $since );
 
 		if ( is_wp_error( $response ) ) {
-			$this->retry_page( $skip, $run, $attempt, $response, 'the page could not be read' );
+			$this->retry_page( $skip, $run, $attempt, $response, 'the page could not be read', $since );
 
 			return;
 		}
@@ -735,12 +1072,29 @@ class ProductSync {
 		$rows  = $response['data'];
 		$total = isset( $response['meta']['totalCount'] ) ? (int) $response['meta']['totalCount'] : 0;
 
-		// Recorded from the first page only. Kontor repeats totalCount on every page,
-		// but a catalogue that changed mid-walk would then move the goalposts under a
-		// bar that is already half full.
-		if ( 0 === (int) $skip ) {
+		/*
+		 * Recorded from the first page only. Kontor repeats totalCount on every page,
+		 * but a catalogue that changed mid-walk would then move the goalposts under a
+		 * bar that is already half full. Never on a changes-only run: totalCount
+		 * ignores updatefrom and would promise the whole catalogue.
+		 */
+		if ( 0 === (int) $skip && '' === $since ) {
 			Status::measure( self::JOB, $total );
 		}
+
+		if ( '' !== $since && $this->ignored_since( $rows, $since ) ) {
+			self::forget_changes();
+
+			Status::fail(
+				self::JOB,
+				__( 'Kontor answered a request for changed articles with articles that had not changed, so the run was stopped. The next run will read the whole catalogue.', 'woo-kontor-sync-pro' )
+			);
+			$this->log( 'error', sprintf( 'Product sync stopped: Kontor ignored updatefrom %s and returned unchanged articles.', $since ) );
+
+			return;
+		}
+
+		$this->note_changes( $run, $rows );
 
 		$counts = array(
 			'created'       => 0,
@@ -797,8 +1151,21 @@ class ProductSync {
 					'skip'    => $processed,
 					'run'     => $run,
 					'attempt' => 1,
+					'since'   => $since,
 				)
 			);
+
+			return;
+		}
+
+		/*
+		 * A changes-only run ends here. It must never reach finalise(): an article it
+		 * did not read has not changed, not left the catalogue, and drafting it — or
+		 * measuring the catalogue as the handful of rows this read — would take the
+		 * shop dark. The next full walk does both.
+		 */
+		if ( '' !== $since ) {
+			$this->complete( true );
 
 			return;
 		}
@@ -827,9 +1194,10 @@ class ProductSync {
 	 * @param int       $attempt Which attempt this was, counting from one.
 	 * @param \WP_Error $error   What went wrong.
 	 * @param string    $what    Short description of the step that failed, for the log.
+	 * @param string    $since   The updatefrom of a changes-only run; empty for a full walk.
 	 * @return void
 	 */
-	protected function retry_page( $skip, $run, $attempt, $error, $what ) {
+	protected function retry_page( $skip, $run, $attempt, $error, $what, $since = '' ) {
 		$attempt   = max( 1, (int) $attempt );
 		$delays    = self::PAGE_RETRY_DELAYS;
 		$transient = 'retry' === Client::detail( $error, 'disposition', 'fail' );
@@ -856,6 +1224,7 @@ class ProductSync {
 					'skip'    => (int) $skip,
 					'run'     => (int) $run,
 					'attempt' => $attempt + 1,
+					'since'   => (string) $since,
 				),
 				$delay
 			);
@@ -1272,31 +1641,48 @@ class ProductSync {
 	 * Close the run and say what it did.
 	 *
 	 * Reached from the drafting pass or from the trash pass, whichever ends the chain,
-	 * so there is one wording rather than two that could drift apart. It takes no run
-	 * identifier: everything it reports was accumulated by Status::progress() as the
-	 * run went, and whichever pass gets here has already checked the run is current.
+	 * so there is one wording rather than two that could drift apart — and from the
+	 * last page of a changes-only run, which has neither. It takes no run identifier:
+	 * everything it reports was accumulated by Status::progress() as the run went, and
+	 * whichever pass gets here has already checked the run is current.
 	 *
+	 * @param bool $changes_only Whether the run read only articles Kontor had changed.
 	 * @return void
 	 */
-	protected function complete() {
+	protected function complete( $changes_only = false ) {
 		$status = Status::get( self::JOB );
 		$counts = $status['counts'];
 
 		/*
 		 * The run got as far as drafting, so what it read is what the catalogue is. Any
 		 * shrink held back for a second opinion is cleared with it — whatever was
-		 * waiting to be confirmed has been overtaken by this.
+		 * waiting to be confirmed has been overtaken by this. Not after a changes-only
+		 * run, which read a handful of rows: recorded as the catalogue's size, the next
+		 * full walk would read as the catalogue having grown a hundredfold, and the one
+		 * after a blip would be measured against nothing.
 		 */
-		self::remember_catalogue( (int) $status['processed'], 0 );
+		if ( ! $changes_only ) {
+			self::remember_catalogue( (int) $status['processed'], 0 );
+		}
 
-		$message = sprintf(
-			/* translators: 1: created count, 2: updated count, 3: unchanged count, 4: drafted count. */
-			__( '%1$d created, %2$d updated, %3$d unchanged, %4$d drafted.', 'woo-kontor-sync-pro' ),
-			isset( $counts['created'] ) ? (int) $counts['created'] : 0,
-			isset( $counts['updated'] ) ? (int) $counts['updated'] : 0,
-			isset( $counts['skipped'] ) ? (int) $counts['skipped'] : 0,
-			isset( $counts['drafted'] ) ? (int) $counts['drafted'] : 0
-		);
+		$this->promote_changes( ! $changes_only, $changes_only && ! empty( $counts['failed'] ) );
+
+		$message = $changes_only
+			? sprintf(
+				/* translators: 1: created count, 2: updated count, 3: unchanged count. */
+				__( 'Read only the articles Kontor changed recently: %1$d created, %2$d updated, %3$d unchanged.', 'woo-kontor-sync-pro' ),
+				isset( $counts['created'] ) ? (int) $counts['created'] : 0,
+				isset( $counts['updated'] ) ? (int) $counts['updated'] : 0,
+				isset( $counts['skipped'] ) ? (int) $counts['skipped'] : 0
+			)
+			: sprintf(
+				/* translators: 1: created count, 2: updated count, 3: unchanged count, 4: drafted count. */
+				__( '%1$d created, %2$d updated, %3$d unchanged, %4$d drafted.', 'woo-kontor-sync-pro' ),
+				isset( $counts['created'] ) ? (int) $counts['created'] : 0,
+				isset( $counts['updated'] ) ? (int) $counts['updated'] : 0,
+				isset( $counts['skipped'] ) ? (int) $counts['skipped'] : 0,
+				isset( $counts['drafted'] ) ? (int) $counts['drafted'] : 0
+			);
 
 		$no_image = isset( $counts['no_image'] ) ? (int) $counts['no_image'] : 0;
 
@@ -2460,7 +2846,7 @@ class ProductSync {
 		 * partial download would retire the missing images for good: the next run finds
 		 * the article unchanged and never asks for them again.
 		 */
-		if ( count( $attachment_ids ) === count( $files ) ) {
+		if ( count( $attachment_ids ) === count( $files ) && 0 === $this->outdated_kept ) {
 			$product->update_meta_data( self::META_IMAGE_HASH, $hash );
 		}
 
@@ -2498,22 +2884,18 @@ class ProductSync {
 		$attachments = array();
 		$pending     = array();
 		$candidates  = array();
+		$reused      = array();
+		$outdated    = array();
 		$by_filename = $this->images_by_filename( $existing );
+
+		$this->outdated_kept = 0;
 
 		foreach ( $urls as $url ) {
 			$attachment_id = $this->attachment_for_source( $url );
 
-			// Already in the library, shared with some other article. No HTTP at all.
+			// Already in the library, perhaps shared with some other article.
 			if ( $attachment_id ) {
-				$attachments[ $url ] = $attachment_id;
-
-				/*
-				 * Reused rather than downloaded, so attach() never sees it — but a
-				 * picture arriving on a product still needs its alt text. Only when it
-				 * has none: whatever is there was written for the article that fetched
-				 * it, and this one has no better claim to describe a shared photograph.
-				 */
-				$this->describe( $attachment_id, $name );
+				$reused[ $url ] = $attachment_id;
 
 				continue;
 			}
@@ -2533,6 +2915,26 @@ class ProductSync {
 			}
 
 			$pending[ $url ] = $url;
+		}
+
+		foreach ( $this->confirm_reused( $reused, $sku ) as $url => $attachment_id ) {
+			if ( $attachment_id ) {
+				$attachments[ $url ] = $attachment_id;
+
+				/*
+				 * Reused rather than downloaded, so attach() never sees it — but a
+				 * picture arriving on a product still needs its alt text. Only when it
+				 * has none: whatever is there was written for the article that fetched
+				 * it, and this one has no better claim to describe a shared photograph.
+				 */
+				$this->describe( $attachment_id, $name );
+
+				continue;
+			}
+
+			// Replaced on the host under the same name. Fetch the new one.
+			$outdated[ $url ] = $reused[ $url ];
+			$pending[ $url ]  = $url;
 		}
 
 		foreach ( $this->adopt( $candidates, $sku ) as $url => $attachment_id ) {
@@ -2555,6 +2957,8 @@ class ProductSync {
 					sprintf( 'Could not download image %s for article %s: %s', $url, $sku, $file->get_error_message() )
 				);
 
+				$this->keep_outdated( $attachments, $outdated, $url );
+
 				continue;
 			}
 
@@ -2565,6 +2969,8 @@ class ProductSync {
 					'warning',
 					sprintf( 'Could not attach image %s to article %s: %s', $url, $sku, $attachment_id->get_error_message() )
 				);
+
+				$this->keep_outdated( $attachments, $outdated, $url );
 
 				continue;
 			}
@@ -2929,6 +3335,134 @@ class ProductSync {
 	}
 
 	/**
+	 * Check that the images already downloaded from these URLs are still what the host serves.
+	 *
+	 * Images are deduplicated on their source URL, so a photograph replaced in Kontor
+	 * under the same filename used to be reused for ever: the URL matched, nothing was
+	 * fetched, and the shop kept showing the old picture while every other change to
+	 * the article arrived. This asks the host how long each file is now and compares it
+	 * with the copy on disk, the same test adopt() makes.
+	 *
+	 * The two differ on what an unanswered HEAD means. A file adopted by name is a guess
+	 * until the host confirms it; a file this plugin downloaded from that very URL is
+	 * not, so a host that will not say keeps the copy we have. Only a reported length
+	 * that differs sends an image to be downloaded again.
+	 *
+	 * It is only asked when the product's image list has changed, because that is the
+	 * only time this runs at all — an article whose filenames are unchanged never
+	 * reaches resolve_images().
+	 *
+	 * @param array<string,int> $reused URL to the attachment already downloaded from it.
+	 * @param string            $sku    Article number, for the log.
+	 * @return array<string,int> URL to attachment ID, or 0 where the host has a different file.
+	 */
+	protected function confirm_reused( array $reused, $sku ) {
+		$results = $reused;
+
+		if ( empty( $reused ) ) {
+			return $results;
+		}
+
+		/**
+		 * Filters whether images already downloaded are checked against the host again.
+		 *
+		 * @since 0.35.0
+		 *
+		 * @param bool   $confirm Whether to compare sizes with the image host.
+		 * @param string $sku     Article number being imported.
+		 */
+		if ( ! apply_filters( 'woo_kontor_sync_confirm_reused_images', true, $sku ) ) {
+			return $results;
+		}
+
+		$sizes = array();
+
+		foreach ( $reused as $url => $attachment_id ) {
+			$size = $this->original_size( (int) $attachment_id );
+
+			if ( $size > 0 ) {
+				$sizes[ $url ] = $size;
+			}
+		}
+
+		if ( empty( $sizes ) ) {
+			return $results;
+		}
+
+		$lengths = $this->head_batch( array_keys( $sizes ) );
+
+		foreach ( $sizes as $url => $local ) {
+			$remote = isset( $lengths[ $url ] ) ? (int) $lengths[ $url ] : 0;
+
+			if ( $remote < 1 || $remote === $local ) {
+				continue;
+			}
+
+			$results[ $url ] = 0;
+
+			$this->log(
+				'info',
+				sprintf(
+					'Image %1$s for article %2$s has changed on the host (%3$d bytes here, %4$d there); downloading it again.',
+					$url,
+					$sku,
+					$local,
+					$remote
+				)
+			);
+		}
+
+		return $results;
+	}
+
+	/**
+	 * How large the file an attachment was created from is, in bytes.
+	 *
+	 * The original rather than the attached file: WordPress scales an image wider than
+	 * 2560 pixels and rotates one carrying an EXIF orientation, and then attaches the
+	 * edited copy. Compared against the host, that copy would never match, and every
+	 * such image would be downloaded again on each change to its article.
+	 *
+	 * @param int $attachment_id Attachment to measure.
+	 * @return int Size in bytes, or 0 when there is no file to measure.
+	 */
+	protected function original_size( $attachment_id ) {
+		$path = wp_get_original_image_path( $attachment_id );
+
+		if ( ! $path ) {
+			$path = get_attached_file( $attachment_id );
+		}
+
+		if ( ! $path || ! file_exists( $path ) ) {
+			return 0;
+		}
+
+		return (int) filesize( $path );
+	}
+
+	/**
+	 * Fall back to the outdated copy of an image whose new version could not be fetched.
+	 *
+	 * The old picture is wrong, but a hole in the gallery — or no featured image at
+	 * all — is worse. Counted, so import_images() leaves the hash unstamped and the
+	 * next change to the article tries again.
+	 *
+	 * @param array<string,int> $attachments URL to attachment ID, resolved so far.
+	 * @param array<string,int> $outdated    URL to the copy the host has replaced.
+	 * @param string            $url         URL that could not be fetched.
+	 * @return void
+	 */
+	protected function keep_outdated( array &$attachments, array $outdated, $url ) {
+		if ( ! isset( $outdated[ $url ] ) ) {
+			return;
+		}
+
+		$attachments[ $url ] = (int) $outdated[ $url ];
+
+		++$this->outdated_kept;
+	}
+
+	/**
 	 * Adopt the product's own images where the host confirms they are the same file.
 	 *
 	 * A shop moving onto this sync has usually been filled from the same place: on the
@@ -3134,8 +3668,21 @@ class ProductSync {
 	 * The same reason StockSync::draft_batch() and HeldProducts::counts() ask
 	 * directly: protected meta has no CRUD equivalent to go through, so the choice is
 	 * between hand-written SQL and a query builder charging for flexibility nothing
-	 * here uses. Only one row can matter — LIMIT 1 — because attach() writes the key
-	 * once per file.
+	 * here uses.
+	 *
+	 * Compared as bytes. WordPress creates its tables with a case-insensitive collation,
+	 * so a plain `=` matches "dus103623_001.jpg" to an attachment downloaded from
+	 * "DUS103623_001.jpg" — and the image host is nginx, where those are two different
+	 * files. That is exactly what happened on 3ag.education: Kontor started listing a
+	 * new lowercase photograph, the lookup answered with the old uppercase one, and the
+	 * shop went on showing it. There is no index on meta_value for the cast to defeat;
+	 * the meta_key index does the narrowing either way.
+	 *
+	 * Newest first. A file replaced on the host is downloaded again under the same
+	 * URL, so for a while two attachments carry it: the new one, and the old one still
+	 * shown by any other product sharing it until it is discarded. The new one is the
+	 * answer, and the other products move to it the next time their images are
+	 * resolved.
 	 *
 	 * @param string $url Source URL.
 	 * @return int Attachment ID, or 0 when the file has not been imported yet.
@@ -3146,7 +3693,7 @@ class ProductSync {
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Explained above; the answer decides whether an HTTP request is made and must not come from a stale cache.
 		$attachment_id = $wpdb->get_var(
 			$wpdb->prepare(
-				"SELECT post_id FROM {$wpdb->postmeta} WHERE meta_key = %s AND meta_value = %s LIMIT 1",
+				"SELECT post_id FROM {$wpdb->postmeta} WHERE meta_key = %s AND CAST( meta_value AS BINARY ) = %s ORDER BY meta_id DESC LIMIT 1",
 				self::META_IMAGE_SOURCE,
 				$url
 			)

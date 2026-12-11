@@ -111,7 +111,8 @@ class RestJobsTest extends WP_UnitTestCase {
 	 * @return bool True when something is queued.
 	 */
 	private function is_queued( $hook ) {
-		return as_has_scheduled_action( $hook, array(), Scheduler::GROUP );
+		// Any arguments: a product run somebody asked for carries "full", a schedule nothing.
+		return as_has_scheduled_action( $hook, null, Scheduler::GROUP );
 	}
 
 	/**

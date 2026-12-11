@@ -592,6 +592,38 @@ of them wrong produces silently wrong data rather than an error:
       downloaded it.
     - **It only ever helps the first run.** After that every image is stamped and
       `attachment_for_source()` answers first. `woo_kontor_sync_adopt_existing_images` turns it off.
+  - **The source lookup is case-sensitive — `CAST( meta_value AS BINARY )` — and must stay so.**
+    WordPress creates its tables `utf8mb4_unicode_520_ci`, so a plain `=` treats
+    `dus103623_001.jpg` and `DUS103623_001.jpg` as one URL, while the image host (nginx) serves
+    them as two different files. On 3ag.education in December 2026 Kontor began listing a new
+    lowercase featured image (183253 bytes) beside the old uppercase one (187885 bytes, still on the
+    host); the article's text, title and gallery all updated and the featured image silently stayed
+    the old one. Across the 14965 image URLs in the feed that was the only one affected at the time.
+    With the cast, the new URL misses, the old file becomes an adoption candidate by its
+    case-insensitive filename, the HEAD reports a different size, and the new file is downloaded.
+    `test_a_url_differing_only_in_case_is_not_the_same_image` is the guard.
+  - **A photograph replaced in Kontor under the same filename is noticed, by its size.** Up to
+    0.34.0 a URL already in the library was reused without asking anything, so a replacement
+    uploaded under an unchanged name would never have arrived. `ProductSync::confirm_reused()` now
+    HEADs every reused URL and compares the length with the file on disk — `adopt()`'s test, at
+    the same width, on the same `head_batch()`.
+    - **No answer keeps the copy**, the opposite of adoption. That file *was* downloaded from that
+      URL; a guess by filename was not. Only a reported length that differs re-downloads.
+    - **Measured against the original upload** (`wp_get_original_image_path()`), never the scaled or
+      rotated copy WordPress attaches for large or EXIF-rotated images, which would never match and
+      would re-download on every change.
+    - **The new file is a new attachment** under a unique name, so no browser or CDN serves the old
+      bytes from the old address. `attachment_for_source()` is `ORDER BY meta_id DESC`, so the
+      newest copy of a URL is the one reused; the old one is discarded by the usual rule once no
+      product shows it. Other products sharing it move over the next time their own image list
+      changes, not before.
+    - **A replacement that cannot be fetched keeps the old picture** rather than leaving a hole, and
+      leaves `META_IMAGE_HASH` unstamped (`$outdated_kept`), so the next change tries again.
+    - **It only runs when the article's image list has changed**, because nothing else reaches
+      `resolve_images()`. A photograph replaced with *every* filename kept still goes unnoticed: the
+      hash matches and no request is made. Catching that would mean a HEAD per image per run;
+      Kontor's `Updatedatum` column is the cheaper signal if it turns out to move on image changes.
+      `woo_kontor_sync_confirm_reused_images` turns the check off.
   - **The lookup is hand-written SQL, and the reason is measurement.** Through `get_posts()` it took
     **26.4ms** against the development site's library and **0.44ms** written out — sixty times, all
     of it `WP_Query`'s own setup rather than the database, which answers from the `meta_key` index
@@ -686,7 +718,29 @@ of them wrong produces silently wrong data rather than an error:
     partial download would retire the missing images for good, because the next run finds the
     article unchanged and never asks again. For the same reason the unchanged-article skip path
     still offers the row to the image queue before returning `skipped`.
-- **`paging.take` is capped at 2000** server-side, silently. Requesting 5000 returns 2000, so a
+- **`filter.updatefrom` and the `Updatedatum` column** were added to the `products` entity in
+  December 2026 (announced by Kontor, then probed on 11 December 2026 against the EDU list, 5004
+  articles). As of 0.35.0 the product sync reads changes alone between full walks; see "Changes-only
+  product runs" under the sync layer.
+  - **`Updatedatum` is on every row and never null**, an ISO datetime with **no timezone** and a
+    variable fraction (`2026-12-10T14:26:21.83`, 21–23 characters). Presumably Kontor's local time;
+    unconfirmed.
+  - **It starts at 19 May 2026.** 762 rows carry exactly `2026-05-19T17:10:16.917`, and 1208
+    `2026-07-02T16:22:19.333` and 932 `2026-10-13T09:54:40.11` are bulk edits. Nothing before that
+    floor means anything.
+  - **It does not move on stock.** 16 articles changed between 1 and 11 December while orders
+    shipped every day, so `Lagerbestand` changes do not bump it. Whether a price-list change,
+    `Ws_aktiv`, a category assignment or an image replaced under the same filename bumps it is
+    **not established**; a changed image *filename* does (`DUS103623`, see the images section).
+  - **`updatefrom` is inclusive** (`>=`), compares to the millisecond, and accepts a date alone, a
+    datetime truncated to seconds, or a trailing `Z` (which it ignores — `…T00:00:00Z` returned the
+    same rows as without). It combines with `herstellerids` and `shoptype`.
+  - **A value it cannot parse is silently ignored**: `"garbage"` returns the whole catalogue with
+    `success: true`. The safe direction, but nothing says it happened.
+  - **`totalCount` ignores it** and keeps reporting the whole catalogue (5004 with 8 rows back), so
+    it cannot size a filtered run's progress bar.
+  - **Filtered results are sorted newest first** and paged stably; unfiltered results are in no
+    date order. Requesting 5000 returns 2000, so a
   pager that trusts its own page size skips records. `Client::MAX_PAGE_SIZE` enforces the cap, and
   `ProductSync::import_page()` advances `skip` by the rows actually returned rather than by the page
   size it asked for, which is what keeps the walk correct when a page comes back short.
@@ -1225,7 +1279,7 @@ disables a schedule.
 
 The ERP is a remote REST service. Treat it as slow, occasionally unavailable, and never trusted.
 
-Five jobs are implemented: **product sync** (1–30 days), **stock sync** (15 minutes–1 day), **order
+Five jobs are implemented: **product sync** (15 minutes–30 days), **stock sync** (15 minutes–1 day), **order
 sync** pushing to Kontor, **delivery sync** pulling status and tracking back, and **invoice sync**
 (1 hour–1 day) downloading invoice PDFs. Nothing shorter than an hour for invoices: the listing has
 no incremental filter, so a tighter schedule only re-reads the same history more often.
@@ -1267,6 +1321,73 @@ must not rewrite it.
   come back, only their prices.
 - **The first run of all is never held back.** With no stored size there is no shrink to measure,
   and a shop with nothing imported yet has nothing to lose either way.
+
+**Changes-only product runs.** From 0.35.0 a *scheduled* product run reads only the articles Kontor
+has changed, through `filter.updatefrom`, unless `ProductSync::changes_since()` decides a full walk is
+due. The full walk is still the only kind of run that drafts, trashes or measures the catalogue, and
+everything below is about keeping a changes-only run away from all three.
+
+- **A changes-only run ends on its last page and never reaches `finalise()`.** An article it did not
+  read has not changed. It has not left the catalogue, and drafting on that reading would take the
+  shop dark the first time it ran. `complete( true )` closes it without `remember_catalogue()`,
+  because a handful of rows recorded as the catalogue's size would make the next full walk read as
+  a hundredfold growth, and the one after a real shrink would have nothing to be measured against.
+  `test_a_changes_only_run_never_drafts_or_measures` is the guard, and was checked by letting the
+  run through to `finalise()` and watching it fail.
+- **Only on a schedule shorter than a day.** A shop on daily or longer has always had a full walk
+  every run, which drafts what Kontor dropped overnight and picks up changes that do not move
+  `Updatedatum`. Thinning that to once a week would quietly take both away: 3ag.education was on
+  daily when this shipped. The mode exists to make the 15-minute, hourly and 6-hour choices cheap.
+- **When it falls back to a full walk:** a daily or longer schedule, no watermark recorded, the
+  last full walk *started* longer than `FULL_WALK_EVERY` ago (a week,
+  `woo_kontor_sync_full_walk_every`, zero for every run), or a change to `changes_config()`. That
+  fingerprint covers the shop type, the manufacturer filter, categories, both withheld requirements,
+  the image base URL and **`WKSYNC_VERSION`**: the settings that change what happens to articles
+  that have *not* changed, and the release that might change what an import writes. So the first
+  scheduled run after an update is still a full walk, as every earlier "the first run after X
+  rewrote the catalogue" note assumes.
+  - `full_at` is the run's **start**, from `Status`. The next scheduled run starts one interval after
+    the last one started, so a stamp taken at completion would come up short by the walk's length. **Run now and the REST trigger always walk in full**:
+  `Scheduler::trigger()` queues `array( 'full' => true )` for products only, and the recurring action
+  carries no argument. Every queue lookup matches on the hook alone, so the argument changes nothing
+  there.
+- **The watermark is Kontor's own `Updatedatum`, never this server's clock.** Neither side carries a
+  timezone, so comparing against `time()` would be wrong by the offset and by DST. The run asks for
+  the newest change a completed run read, minus `CHANGES_OVERLAP` (a day). The overlap covers an
+  article changed mid-walk and stamped earlier than a row already read. It costs a few dozen rows
+  that the change hash then skips.
+  - It lives in `ProductSync::CHANGES_OPTION` (`woo_kontor_sync_changes`), kept separate from
+    `CATALOGUE_OPTION` for the same reason that one is separate from the settings.
+  - **Each page notes its newest change as `pending`, and only a completed run promotes it**
+    (`note_changes()`, `promote_changes()`). A run that dies halfway has not read everything after
+    the old watermark.
+  - **It never moves backwards**: the overlap re-reads older rows.
+  - **A changes-only run with a failed article does not move it**, so the next run reads that
+    change again. A full walk always moves it on, or one article that can never be imported would
+    pin it for good.
+  - **A full walk sets it too**, along with `full_at` and the settings fingerprint, and only from
+    `complete()`. So a full walk stopped by `catalogue_is_credible()` records nothing, and the next
+    run is a full walk again.
+- **`kontor_datetime()` strips a timezone suffix** (`Z`, `+01:00`) and allows up to nine fraction
+  digits, though neither has been seen. Kontor starting to send one must not read as the filter
+  being ignored, or every scheduled run would become a full walk. The day of overlap absorbs the
+  hour or two such a change could shift. A full walk that finds no usable `Updatedatum` at all logs
+  a warning, because it means every run from then on is a full walk.
+- **Kontor ignoring the filter stops the run.** It answers an unparseable `updatefrom` with the whole
+  catalogue and `success: true`. `ignored_since()` checks every row for an `Updatedatum` at or after
+  what was asked, and treats a missing column the same way. On any miss the run fails before
+  importing the page, and `forget_changes()` sends the next run back to a full walk.
+- **`since` travels in every page action's arguments**, including retries. An action queued before
+  0.35.0 arrives without it and is the full walk it always was.
+- **No progress total**: `totalCount` ignores the filter, so `Status::measure()` is skipped and the
+  bar is indeterminate.
+- **Known gaps.** A change that does not move `Updatedatum` reaches the shop only on the next full
+  walk. That includes stock, which the stock sync carries anyway, and possibly price-list changes,
+  which are not established. And if more than one page of changes (200) arrives while an article is
+  edited mid-walk, the newest-first order can shift an article past the page boundary. The day of
+  overlap usually catches it, and the weekly walk always does.
+- **The interval floor dropped to 15 minutes** for this reason, reusing the stock sync's labels. A
+  changes-only run is one request and a handful of writes.
 
 **One job removes products, and only where a shop has asked for it.**
 `Settings::TRASH_UNMANAGED` (`trash_unmanaged`, off by default) chains

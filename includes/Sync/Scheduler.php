@@ -303,8 +303,8 @@ class Scheduler {
 	 * @return void
 	 */
 	public function register() {
-		add_action( self::ACTION_SYNC_PRODUCTS, array( $this, 'handle_products' ) );
-		add_action( self::ACTION_SYNC_PRODUCTS_PAGE, array( $this, 'handle_products_page' ), 10, 3 );
+		add_action( self::ACTION_SYNC_PRODUCTS, array( $this, 'handle_products' ), 10, 1 );
+		add_action( self::ACTION_SYNC_PRODUCTS_PAGE, array( $this, 'handle_products_page' ), 10, 4 );
 		add_action( self::ACTION_SYNC_PRODUCT_IMAGES, array( $this, 'handle_product_images' ), 10, 3 );
 		add_action( self::ACTION_SYNC_PRODUCTS_FINALISE, array( $this, 'handle_products_finalise' ), 10, 1 );
 		add_action( self::ACTION_SYNC_PRODUCTS_TRASH, array( $this, 'handle_products_trash' ), 10, 1 );
@@ -519,7 +519,16 @@ class Scheduler {
 			}
 		}
 
-		as_enqueue_async_action( $jobs[ $job ]['action'], array(), self::GROUP );
+		/*
+		 * A product run somebody asked for reads the whole catalogue. Run now is what a
+		 * shop manager reaches for when the shop looks wrong, and a changes-only run
+		 * cannot draft, cannot pick up a settings change and cannot see a change that
+		 * did not move Updatedatum. The recurring action carries no argument, so only
+		 * scheduled runs read changes alone.
+		 */
+		$args = 'products' === $job ? array( 'full' => true ) : array();
+
+		as_enqueue_async_action( $jobs[ $job ]['action'], $args, self::GROUP );
 
 		return true;
 	}
@@ -730,10 +739,11 @@ class Scheduler {
 	/**
 	 * Start a product sync.
 	 *
+	 * @param bool $full Whether to read the whole catalogue; set by Run now, absent on a schedule.
 	 * @return void
 	 */
-	public function handle_products() {
-		( new ProductSync() )->start();
+	public function handle_products( $full = false ) {
+		( new ProductSync() )->start( (bool) $full );
 	}
 
 	/**
@@ -744,13 +754,14 @@ class Scheduler {
 	 * version that did not carry it arrives without the argument and defaults to the
 	 * first attempt, which is what it was.
 	 *
-	 * @param int $skip    Number of records already imported.
-	 * @param int $run     Run identifier, used to spot products Kontor no longer lists.
-	 * @param int $attempt Which attempt at this page this is, counting from one.
+	 * @param int    $skip    Number of records already imported.
+	 * @param int    $run     Run identifier, used to spot products Kontor no longer lists.
+	 * @param int    $attempt Which attempt at this page this is, counting from one.
+	 * @param string $since   Kontor datetime for a changes-only run; empty for a full walk.
 	 * @return void
 	 */
-	public function handle_products_page( $skip = 0, $run = 0, $attempt = 1 ) {
-		( new ProductSync() )->import_page( absint( $skip ), absint( $run ), absint( $attempt ) );
+	public function handle_products_page( $skip = 0, $run = 0, $attempt = 1, $since = '' ) {
+		( new ProductSync() )->import_page( absint( $skip ), absint( $run ), absint( $attempt ), is_string( $since ) ? $since : '' );
 	}
 
 	/**
