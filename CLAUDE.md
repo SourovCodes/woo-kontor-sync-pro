@@ -1236,13 +1236,27 @@ of them wrong produces silently wrong data rather than an error:
   — and the tree reaches **five levels deep** on the largest shop, so a parent must be created before
   its children. Measured coverage on ToysOnline: **2333 of 4389 articles carry a category, 2056
   carry none**, 1–8 each, and 9 of the 101 categories are used by nothing.
-- **`/upsert` also writes categories**, selected by `name: categories` with `params.shopid`,
-  `params.overwrite_all` and a `categories` list of `katid` / `katidparent` / `katname`. **Its
-  behaviour has never been established against the live account** — it is the one thing here found
-  from a supplied description rather than by probing — and per that description `overwrite_all: true`
-  replaces the shop's whole tree, so **a category the payload leaves out loses its product
-  assignments in the ERP**. That single sentence is why `Sync\CategoryPush` sends everything in one
-  request, refuses rather than truncates above `MAX_TERMS`, and sits behind a typed confirmation.
+- **`/upsert` also writes categories**, selected by `name: categories` with `meta.userId` and
+  `params.shopid`, `params.overwrite_all` and `params.categories` — a list of `katid` /
+  `katidparent` / `katname`, inside `params`, not at the top level. **Probed on 12 December 2026**
+  against the EDU shop (`136cdc2f…`, 141 categories, none assigned to any article), restored
+  byte-identical afterwards:
+  - **`overwrite_all: false` is an upsert keyed on `katid`.** A new `katid` is added; an existing
+    one has its name *and* its parent replaced. Nothing absent from the payload is touched.
+  - **`overwrite_all: true` replaces the shop's whole tree with the payload.** Two rows sent, two
+    rows left — the other 141 were gone. **An empty list empties the tree.** Neither is refused, and
+    the reply is identical either way.
+  - **The reply says nothing about the categories**: `success: true`, "Operation completed
+    successfully", and one row `{ "Column1": <shopid>, "Column2": <overwrite_all> }`. There are no
+    per-row statuses to read, so the only way to know what a push did is to read the tree back.
+  - **Only the named shop is affected.** Other shops' IDs on the articles' `Categories` were
+    unchanged after every push.
+  - **`katname` is stored exactly as sent.** The tree returns existing names HTML-encoded
+    (`&amp;`), so a round trip must send them back encoded or the stored name changes.
+  - **Still unknown: what a replace does to product assignments**, because this shop had none to
+    lose. The supplied description says a category left out loses its assignments in the ERP, which
+    is why `Sync\CategoryPush` sends everything in one request, refuses rather than truncates above
+    `MAX_TERMS`, refuses an empty tree, and sits behind a typed confirmation.
 - **Image fields are bare filenames** (`abel-AB12_001.jpg`), not URLs. They are only usable if an
   image base URL is configured; with it blank, the sync skips images.
 - **Errors are well formed**: a bad key gives HTTP 401 with `success:false` and
