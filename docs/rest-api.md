@@ -130,6 +130,11 @@ still arriving. Do not treat the queue as work outstanding on the run.
 curl -u ck_xxx:cs_xxx -X POST "https://shop.example/wp-json/wc-wksync/v1/jobs/products/run"
 ```
 
+**A `products` run started here always reads the whole catalogue**, exactly as the settings screen's
+Run now does. Scheduled product runs between weekly full walks read only the articles Kontor has
+changed. Those runs never draft anything and report `total: 0`, because Kontor's article count does
+not apply to them. A run you trigger is never one of them.
+
 ```json
 {
   "job": "products",

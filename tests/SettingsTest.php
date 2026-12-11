@@ -239,15 +239,13 @@ class SettingsTest extends WP_UnitTestCase {
 	}
 
 	/**
-	 * The product sync interval choices stay inside the 1 to 30 day range, and the
-	 * stock ones inside 15 minutes to a day.
+	 * The product sync interval choices stay inside the 15 minute to 30 day range, and
+	 * the stock ones inside 15 minutes to a day.
 	 *
-	 * The floor was seven days until 0.28.0. A full walk is expensive on the first
-	 * run and cheap afterwards — the change hash short-circuits every article that
-	 * has not moved — so nothing about a daily catalogue costs what the old floor
-	 * assumed it did. Nothing shorter than a day is offered: the catalogue is not a
-	 * feed that moves by the hour, and the stock sync is what carries the figures
-	 * that do.
+	 * The floor was seven days until 0.28.0 and a day until 0.35.0. Since then a
+	 * scheduled run between weekly full walks reads only the articles Kontor has
+	 * changed, which is one request and a handful of writes, so the floor is the
+	 * stock sync's own.
 	 *
 	 * @return void
 	 */
@@ -259,7 +257,7 @@ class SettingsTest extends WP_UnitTestCase {
 		$product = $scheduled( Settings::product_sync_intervals() );
 		$stock   = $scheduled( Settings::stock_sync_intervals() );
 
-		$this->assertSame( DAY_IN_SECONDS, min( $product ) );
+		$this->assertSame( 15 * MINUTE_IN_SECONDS, min( $product ) );
 		$this->assertSame( 30 * DAY_IN_SECONDS, max( $product ) );
 		$this->assertSame( 15 * MINUTE_IN_SECONDS, min( $stock ) );
 		$this->assertSame( DAY_IN_SECONDS, max( $stock ) );

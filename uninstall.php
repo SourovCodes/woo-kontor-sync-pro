@@ -19,6 +19,7 @@ delete_option( 'woo_kontor_sync_settings' );
 delete_option( 'woo_kontor_sync_version' );
 delete_option( 'woo_kontor_sync_job_status' );
 delete_option( 'woo_kontor_sync_catalogue' );
+delete_option( 'woo_kontor_sync_changes' );
 
 /*
  * The two customer emails' own settings, which WooCommerce stores per email id.

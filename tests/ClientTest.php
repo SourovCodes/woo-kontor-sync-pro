@@ -166,6 +166,31 @@ class ClientTest extends WP_UnitTestCase {
 	}
 
 	/**
+	 * A changes-only request carries updatefrom, and an ordinary one does not.
+	 *
+	 * @return void
+	 */
+	public function test_updatefrom_is_sent_only_when_asked_for() {
+		$empty = array(
+			'success' => true,
+			'data'    => array(),
+			'meta'    => array(),
+		);
+
+		$this->fake_response( 200, $empty );
+		( new Client( $this->settings() ) )->fetch_products( 0, 200, null, array(), '2026-12-09T14:26:21' );
+		$body = json_decode( $this->captured['args']['body'], true );
+
+		$this->assertSame( '2026-12-09T14:26:21', $body['filter']['updatefrom'] );
+
+		$this->fake_response( 200, $empty );
+		( new Client( $this->settings() ) )->fetch_products( 0, 200 );
+		$body = json_decode( $this->captured['args']['body'], true );
+
+		$this->assertArrayNotHasKey( 'updatefrom', $body['filter'] );
+	}
+
+	/**
 	 * The manufacturer entity is sent without paging or filter.
 	 *
 	 * @return void

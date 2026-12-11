@@ -228,11 +228,14 @@ class ImageAdoptionTest extends WP_UnitTestCase {
 	}
 
 	/**
-	 * An image already stamped as ours skips the whole path.
+	 * An image already stamped as ours is never adopted or downloaded again on a silent host.
+	 *
+	 * It is still asked about — the host may have replaced it — but unlike an adoption
+	 * candidate, no answer means keeping it. See ImageReplacementTest.
 	 *
 	 * @return void
 	 */
-	public function test_an_image_already_ours_is_not_re_verified() {
+	public function test_an_image_already_ours_is_kept_when_the_host_is_silent() {
 		$existing = $this->attachment_with_file( 'abel-AB12_008.jpg', 512 );
 		$url      = self::BASE . 'abel-AB12_008.jpg';
 
@@ -243,7 +246,6 @@ class ImageAdoptionTest extends WP_UnitTestCase {
 		$resolved = $sync->run_resolve( array( $url ), 0, 'abel-AB12', 'Abel blocks', array( $existing ) );
 
 		$this->assertSame( array( $existing ), $resolved );
-		$this->assertSame( array(), $sync->head_batches, 'No HEAD for a file we already know.' );
 		$this->assertSame( array(), $sync->batches );
 	}
 }
