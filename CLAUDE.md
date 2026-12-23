@@ -18,7 +18,7 @@ WordPress, WooCommerce or PHP.
 |---|---|---|
 | WordPress | 7.0 (current latest) | `Requires at least` header; WordPress blocks activation below it |
 | PHP | 8.2 | `Requires PHP` header, `composer.json`, PHPCompatibilityWP `testVersion` |
-| WooCommerce | 11.0 (current latest) | `Requires Plugins` header plus a runtime `version_compare` check |
+| WooCommerce | 11.4 (current latest) | `Requires Plugins` header plus a runtime `version_compare` check |
 | HPOS | **Required, not merely supported** | Runtime check; the plugin refuses to boot without it |
 
 **High-Performance Order Storage is a hard requirement.** Declaring compatibility is not enough:
@@ -217,6 +217,15 @@ of them wrong produces silently wrong data rather than an error:
   prints only the SKU, the categories and the tags, so without this the EAN sits in a field nobody
   but an admin sees. A product whose EAN another product already holds has none — the import passes
   over the duplicate — so it shows no row rather than an empty one.
+- **`Mpn` goes into WooCommerce's own MPN** (`set_mpn()`, core since **11.4**, which is why that is
+  the floor). Up to 0.35.0 it was written only to `_wksync_mpn`, a protected key nothing rendered, so
+  the MPN box on the Inventory tab stayed empty. That key is now `ProductSync::META_LEGACY_MPN`,
+  deleted whenever a product is written. An article with no `Mpn` leaves the product's own alone, as
+  with the EAN. WooCommerce serves the field on `/wc/v3/products` as `mpn` itself.
+- **`ProductSync::MAPPING_VERSION` is part of the change hash.** Raise it when an import starts
+  writing a field Kontor already sent: the row has not changed, so every existing product would
+  otherwise be skipped and never receive it. The cost is one rewrite of the whole catalogue on the
+  next full walk.
 - **`Verkaufsmenge` and `Verkaufsmenge_staffel` are the quantities an article is sold in** — the
   smallest that may be bought and the step it goes up in. Both keys are **always present and either
   can be null**. They become `ProductSync::META_MIN_QTY` (`_wksync_min_qty`) and
