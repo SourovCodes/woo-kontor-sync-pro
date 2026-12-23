@@ -303,6 +303,70 @@ class SyncTest extends WP_UnitTestCase {
 	}
 
 	/**
+	 * A product imported before the MPN was mapped receives it from an unchanged article.
+	 *
+	 * The row Kontor sends is the same as it always was, so the hash an earlier version
+	 * stored has to stop matching or the product would be skipped and stay empty.
+	 *
+	 * @return void
+	 */
+	public function test_an_existing_product_is_given_its_mpn() {
+		$sync = new ProductSync( null, $this->retail_settings() );
+		$sync->import_article( $this->article(), 1000 );
+
+		$id      = wc_get_product_id_by_sku( 'abel-AB12' );
+		$product = wc_get_product( $id );
+
+		// What 0.35.0 left behind: its own meta key, its own hash, and no MPN.
+		$mapped = array( '_wksync_shoptype' => 'B2C' );
+		$fields = new \ReflectionMethod( $sync, 'mapped_fields' );
+		$images = new \ReflectionMethod( $sync, 'image_keys' );
+
+		foreach ( array_merge( $fields->invoke( $sync ), $images->invoke( $sync ) ) as $field ) {
+			$mapped[ $field ] = $this->article()[ $field ] ?? null;
+		}
+
+		$product->set_mpn( '' );
+		$product->update_meta_data( '_wksync_mpn', 'AB12' );
+		$product->update_meta_data( ProductSync::META_HASH, md5( (string) wp_json_encode( $mapped ) ) );
+		$product->save();
+
+		$this->assertSame( 'updated', $sync->import_article( $this->article(), 2000 ) );
+
+		$product = wc_get_product( $id );
+
+		$this->assertSame( 'AB12', $product->get_mpn() );
+		$this->assertSame( '', (string) $product->get_meta( '_wksync_mpn' ) );
+		$this->assertSame( 'skipped', $sync->import_article( $this->article(), 3000 ) );
+	}
+
+	/**
+	 * An article with no part number leaves the product's own alone.
+	 *
+	 * @return void
+	 */
+	public function test_a_missing_mpn_keeps_the_one_already_there() {
+		$sync = new ProductSync( null, $this->retail_settings() );
+		$sync->import_article( $this->article( array( 'Mpn' => null ) ), 1000 );
+
+		$product = wc_get_product( wc_get_product_id_by_sku( 'abel-AB12' ) );
+		$this->assertSame( '', $product->get_mpn() );
+
+		$product->set_mpn( 'TYPED-1' );
+		$product->save();
+
+		$changed = $this->article(
+			array(
+				'Mpn' => null,
+				'UVP' => 90.0,
+			)
+		);
+
+		$this->assertSame( 'updated', $sync->import_article( $changed, 2000 ) );
+		$this->assertSame( 'TYPED-1', wc_get_product( $product->get_id() )->get_mpn() );
+	}
+
+	/**
 	 * On a retail shop UVP is the price, and Ek is not imported at all.
 	 *
 	 * @return void
@@ -314,7 +378,7 @@ class SyncTest extends WP_UnitTestCase {
 		$product = wc_get_product( wc_get_product_id_by_sku( 'abel-AB12' ) );
 
 		$this->assertSame( '81.9', $product->get_regular_price() );
-		$this->assertSame( 'AB12', $product->get_meta( '_wksync_mpn' ) );
+		$this->assertSame( 'AB12', $product->get_mpn() );
 
 		// Ek is the purchase price and must not be stored anywhere.
 		$this->assertSame( '', (string) $product->get_meta( '_wksync_cost' ) );

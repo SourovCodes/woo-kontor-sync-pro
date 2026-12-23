@@ -114,7 +114,7 @@ class PluginTest extends WP_UnitTestCase {
 
 		$this->assertSame( '7.0', $headers['requires_wp'] );
 		$this->assertSame( '8.2', $headers['requires_php'] );
-		$this->assertSame( '11.0', $headers['requires_wc'] );
+		$this->assertSame( '11.4', $headers['requires_wc'] );
 		$this->assertSame( $headers['requires_wc'], WKSYNC_MIN_WC_VERSION );
 
 		// The site under test must itself satisfy the floors the plugin declares.

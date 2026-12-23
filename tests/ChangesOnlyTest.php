@@ -178,7 +178,9 @@ class ChangesOnlyTest extends WP_UnitTestCase {
 			),
 			false
 		);
-		$this->record( '2026-12-10T14:26:21.83' );
+
+		$full_at = time() - HOUR_IN_SECONDS;
+		$this->record( '2026-12-10T14:26:21.83', $full_at );
 
 		$untouched = $this->synced_product( 'DUS100001', 1000 );
 		$since     = '2026-12-09T14:26:21';
@@ -212,7 +214,7 @@ class ChangesOnlyTest extends WP_UnitTestCase {
 		$state = ProductSync::changes_state();
 
 		$this->assertSame( '2026-12-11T09:00:00.5', $state['since'] );
-		$this->assertSame( time() - HOUR_IN_SECONDS, $state['full_at'] );
+		$this->assertSame( $full_at, $state['full_at'] );
 	}
 
 	/**
@@ -365,7 +367,7 @@ class ChangesOnlyTest extends WP_UnitTestCase {
 		$sync->import_page( 1, $run );
 		$sync->finalise( $run );
 
-		$this->assertSame( time() - 20 * MINUTE_IN_SECONDS, ProductSync::changes_state()['full_at'] );
+		$this->assertSame( $run, ProductSync::changes_state()['full_at'] );
 	}
 
 	/**
