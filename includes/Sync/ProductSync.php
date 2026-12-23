@@ -153,9 +153,22 @@ class ProductSync {
 	);
 
 	/**
-	 * Meta holding the manufacturer part number.
+	 * Meta that held the manufacturer part number before WooCommerce had a field for it.
+	 *
+	 * Nothing writes it. The number now goes into WooCommerce's own MPN, and a copy left
+	 * behind would only go stale beside it, so the import deletes this wherever it
+	 * writes a product.
 	 */
-	const META_MPN = '_wksync_mpn';
+	const META_LEGACY_MPN = '_wksync_mpn';
+
+	/**
+	 * Which version of the field mapping wrote a product.
+	 *
+	 * Part of the change hash. Raise it when an import starts writing a field Kontor
+	 * was already sending: the row itself has not changed, so without this every
+	 * product already in the shop would be skipped and never receive the new field.
+	 */
+	const MAPPING_VERSION = 2;
 
 	/**
 	 * Meta holding the smallest quantity Kontor sells the article in.
@@ -1942,7 +1955,6 @@ class ProductSync {
 		 * manages perfectly well.
 		 */
 		$product->delete_meta_data( self::META_UNMANAGED );
-		$product->update_meta_data( self::META_MPN, $this->text( $row, 'Mpn', '' ) );
 
 		$saved_id = $product->save();
 
@@ -2439,7 +2451,10 @@ class ProductSync {
 	 * @return string Hash of the mapped fields.
 	 */
 	protected function hash( array $row ) {
-		$mapped = array( '_wksync_shoptype' => $this->shoptype() );
+		$mapped = array(
+			'_wksync_shoptype' => $this->shoptype(),
+			'_wksync_mapping'  => self::MAPPING_VERSION,
+		);
 
 		foreach ( array_merge( $this->mapped_fields(), $this->image_keys() ) as $field ) {
 			$mapped[ $field ] = isset( $row[ $field ] ) ? $row[ $field ] : null;
@@ -2589,6 +2604,29 @@ class ProductSync {
 		}
 
 		$this->apply_ean( $product, $this->text( $row, 'Artean', '' ) );
+		$this->apply_mpn( $product, $this->text( $row, 'Mpn', '' ) );
+	}
+
+	/**
+	 * Set the manufacturer part number in WooCommerce's own field.
+	 *
+	 * An article Kontor supplies no number for keeps whatever the product already has,
+	 * the same answer apply_ean() gives, so one typed in by hand survives.
+	 *
+	 * Not sanitize_text_field(), which strips percent-encoded octets.
+	 *
+	 * @param WC_Product_Simple $product Product being populated.
+	 * @param string            $mpn     Part number from the feed, possibly empty.
+	 * @return void
+	 */
+	protected function apply_mpn( $product, $mpn ) {
+		$product->delete_meta_data( self::META_LEGACY_MPN );
+
+		$mpn = trim( wp_strip_all_tags( $mpn ) );
+
+		if ( '' !== $mpn ) {
+			$product->set_mpn( $mpn );
+		}
 	}
 
 	/**

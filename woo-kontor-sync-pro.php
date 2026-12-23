@@ -4,7 +4,7 @@
  * Plugin URI:           https://github.com/SourovCodes/woo-kontor-sync-pro
  * Update URI:           https://github.com/SourovCodes/woo-kontor-sync-pro
  * Description:          Synchronises WooCommerce products, orders and customers with the Kontor ERP.
- * Version:              0.35.0
+ * Version:              0.36.0
  * Requires at least:    7.0
  * Requires PHP:         8.2
  * Requires Plugins:     woocommerce
@@ -13,8 +13,8 @@
  * License URI:          https://www.gnu.org/licenses/gpl-2.0.html
  * Text Domain:          woo-kontor-sync-pro
  * Domain Path:          /languages
- * WC requires at least: 11.0
- * WC tested up to:      11.0
+ * WC requires at least: 11.4
+ * WC tested up to:      11.4
  *
  * @package WooKontorSync
  */
@@ -23,11 +23,11 @@ namespace WooKontorSync;
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'WKSYNC_VERSION', '0.35.0' );
+define( 'WKSYNC_VERSION', '0.36.0' );
 define( 'WKSYNC_PLUGIN_FILE', __FILE__ );
 define( 'WKSYNC_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'WKSYNC_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
-define( 'WKSYNC_MIN_WC_VERSION', '11.0' );
+define( 'WKSYNC_MIN_WC_VERSION', '11.4' );
 
 /**
  * Load the Composer autoloader.
