@@ -751,22 +751,30 @@ of them wrong produces silently wrong data rather than an error:
   - **Filtered results are sorted newest first** and paged stably; unfiltered results are in no
     date order. Requesting 5000 returns 2000, so a
   pager that trusts its own page size skips records. `Client::MAX_PAGE_SIZE` enforces the cap, and
-  `ProductSync::import_page()` advances `skip` by the rows actually returned rather than by the page
+  `ProductSync::import_page()` advances `skip` by the articles it handled rather than by the page
   size it asked for, which is what keeps the walk correct when a page comes back short.
-- **The catalogue is walked at 200 per page** (`Client::PRODUCT_PAGE_SIZE`), one page per Action
-  Scheduler action — about 22 actions for 4386 articles. The limit is our write speed, not the API:
-  saving 500 products took around 78 seconds, long enough to risk being cut short on a slow host.
-  Raise this and the failure mode is a truncated pass, not an API error. That budget only holds
-  because images are downloaded elsewhere; do not put them back in the page action.
+- **The catalogue is requested at 2000 per page** (`Client::PRODUCT_PAGE_SIZE`, the API's own cap),
+  three requests for 4386 articles when nothing has changed. The limit is our write speed, not the
+  API: saving 500 products took around 78 seconds, so a page of 2000 changed ones takes about five
+  minutes — exactly where Action Scheduler marks an action failed, which closes the run behind it.
+  - **`ProductSync::PAGE_TIME_LIMIT` (30s) is what makes that size safe.** An action stops saving
+    there and chains the next at the first article it did not reach, so `skip` advances by the
+    articles *handled*, never by the rows returned. Advancing by the rows would skip the rest of the
+    page and hand it to `finalise()` as dropped. `woo_kontor_sync_page_time_limit` changes it,
+    capped at 240.
+  - The cost is that a page of changed products is requested several times over, so a run that
+    rewrites the whole catalogue is no faster than it was at 200. A run where little has changed is.
+  - That budget only holds because images are downloaded elsewhere; do not put them back in the page
+    action.
 - **The walk ends on an empty page, and on nothing else.** Up to 0.28.0 it ended when `skip` reached
   the `totalCount` the first page reported, which made a number *describing* the catalogue the
   authority on where the catalogue stopped. An absent `totalCount` reads as `0`, so one missing
   field would have ended the walk after a single page and handed `finalise()` the other 4186
   articles as ones Kontor had dropped — the whole shop dark, from a field nobody promised. The count
   is still read on the first page for the progress bar, where being wrong costs nothing. A short
-  page is not the end either, for the reason in the cap above: `skip` advances by the rows actually
-  returned. The cost of all this is one extra request per run, to be told there is nothing left.
-  - **`ProductSync::MAX_PAGES` (1000) is what keeps that terminating**, since a pager that ignored
+  page is not the end either, for the reason in the cap above: `skip` advances by the articles
+  actually handled. The cost of all this is one extra request per run, to be told there is nothing left.
+  - **`ProductSync::MAX_PAGES` (100) is what keeps that terminating**, since a pager that ignored
     `skip` would otherwise walk for ever. Reaching it **fails the run rather than finalising it** —
     a walk that did not finish has no business deciding which articles Kontor has stopped listing.
 - **A page that fails transiently is waited out, not the end of the run.** `retry_page()` queues the
@@ -1406,7 +1414,7 @@ everything below is about keeping a changes-only run away from all three.
   bar is indeterminate.
 - **Known gaps.** A change that does not move `Updatedatum` reaches the shop only on the next full
   walk. That includes stock, which the stock sync carries anyway, and possibly price-list changes,
-  which are not established. And if more than one page of changes (200) arrives while an article is
+  which are not established. And if more than one page of changes (2000) arrives while an article is
   edited mid-walk, the newest-first order can shift an article past the page boundary. The day of
   overlap usually catches it, and the weekly walk always does.
 - **The interval floor dropped to 15 minutes** for this reason, reusing the stock sync's labels. A

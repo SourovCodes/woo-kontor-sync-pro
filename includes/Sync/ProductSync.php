@@ -286,9 +286,20 @@ class ProductSync {
 	 * no business deciding which articles Kontor has stopped listing.
 	 *
 	 * Sized well clear of anything real: the account this was built against lists 4386
-	 * articles, or 22 pages.
+	 * articles, or three pages.
 	 */
-	const MAX_PAGES = 1000;
+	const MAX_PAGES = 100;
+
+	/**
+	 * How many seconds one action spends saving articles before handing over to the next.
+	 *
+	 * Action Scheduler marks an action failed once it has run for five minutes, and the
+	 * run is then closed behind it. A full page of changed products takes about that
+	 * long to write, so an action stops here and the next one asks again from the first
+	 * article not reached. A page of unchanged articles is mostly reads and usually
+	 * fits in one.
+	 */
+	const PAGE_TIME_LIMIT = 30;
 
 	/**
 	 * How long to wait before asking for a page again, per attempt.
@@ -1122,7 +1133,17 @@ class ProductSync {
 			'failed'        => 0,
 		);
 
+		$handled  = 0;
+		$deadline = microtime( true ) + $this->page_time_limit();
+
 		foreach ( $rows as $row ) {
+			// Checked after the first article, so every action moves the walk forward.
+			if ( $handled > 0 && microtime( true ) >= $deadline ) {
+				break;
+			}
+
+			++$handled;
+
 			/*
 			 * One unimportable article must never take the rest of the page with it.
 			 * WooCommerce throws WC_Data_Exception for rejected field values, and a
@@ -1147,9 +1168,11 @@ class ProductSync {
 		}
 
 		Status::progress( self::JOB, $counts );
-		Status::advance( self::JOB, count( $rows ) );
+		Status::advance( self::JOB, $handled );
 
-		$processed = $skip + count( $rows );
+		// By the articles handled, not the rows returned: anything the time limit left
+		// over is where the next request starts.
+		$processed = $skip + $handled;
 
 		/*
 		 * An empty page is the catalogue saying it has ended. Anything else — a full
@@ -1184,6 +1207,24 @@ class ProductSync {
 		}
 
 		Scheduler::chain( Scheduler::ACTION_SYNC_PRODUCTS_FINALISE, array( 'run' => $run ) );
+	}
+
+	/**
+	 * How many seconds one action may spend saving articles.
+	 *
+	 * @return int Seconds, kept well short of Action Scheduler's five minutes.
+	 */
+	protected function page_time_limit() {
+		/**
+		 * Filters how long one product page action saves articles before handing over.
+		 *
+		 * @since 0.37.0
+		 *
+		 * @param int $seconds Seconds; anything above 240 is treated as 240.
+		 */
+		$seconds = (int) apply_filters( 'woo_kontor_sync_page_time_limit', self::PAGE_TIME_LIMIT );
+
+		return max( 0, min( 240, $seconds ) );
 	}
 
 	/**
