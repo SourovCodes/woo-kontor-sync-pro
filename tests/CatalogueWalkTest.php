@@ -11,6 +11,7 @@ use ActionScheduler;
 use ActionScheduler_Store;
 use WC_Product_Simple;
 use WooKontorSync\Admin\Settings;
+use WooKontorSync\Api\Client;
 use WooKontorSync\Sync\ProductSync;
 use WooKontorSync\Sync\Scheduler;
 use WooKontorSync\Sync\Status;
@@ -52,6 +53,7 @@ class CatalogueWalkTest extends WP_UnitTestCase {
 	 */
 	public function tear_down() {
 		remove_all_filters( 'pre_http_request' );
+		remove_all_filters( 'woo_kontor_sync_page_time_limit' );
 
 		parent::tear_down();
 	}
@@ -97,6 +99,27 @@ class CatalogueWalkTest extends WP_UnitTestCase {
 		$this->sync()->import_page( 0, $run );
 
 		$this->assertQueued( Scheduler::ACTION_SYNC_PRODUCTS_PAGE, 'a short page ended the walk' );
+		$this->assertNotQueued( Scheduler::ACTION_SYNC_PRODUCTS_FINALISE );
+	}
+
+	/**
+	 * An action that runs out of time hands over at the first article it did not reach.
+	 *
+	 * Moving on by the rows returned instead would skip the rest of the page, and
+	 * finalise() would then draft every article in it.
+	 *
+	 * @return void
+	 */
+	public function test_a_page_cut_short_by_time_resumes_where_it_stopped() {
+		add_filter( 'woo_kontor_sync_page_time_limit', '__return_zero' );
+
+		$this->serve( array( $this->page( 3 ) ), 3 );
+
+		$run = Status::start( ProductSync::JOB );
+		$this->sync()->import_page( 0, $run );
+
+		$this->assertSame( 1, Status::get( ProductSync::JOB )['processed'] );
+		$this->assertSame( 1, $this->fetch_queued( Scheduler::ACTION_SYNC_PRODUCTS_PAGE )->get_args()['skip'] );
 		$this->assertNotQueued( Scheduler::ACTION_SYNC_PRODUCTS_FINALISE );
 	}
 
@@ -333,7 +356,7 @@ class CatalogueWalkTest extends WP_UnitTestCase {
 	public function test_a_walk_that_never_ends_is_stopped_short_of_drafting() {
 		$run = Status::start( ProductSync::JOB );
 
-		$this->sync()->import_page( ProductSync::MAX_PAGES * 200, $run );
+		$this->sync()->import_page( ProductSync::MAX_PAGES * Client::PRODUCT_PAGE_SIZE, $run );
 
 		$this->assertSame( 'failed', Status::get( ProductSync::JOB )['state'] );
 		$this->assertNotQueued( Scheduler::ACTION_SYNC_PRODUCTS_FINALISE );

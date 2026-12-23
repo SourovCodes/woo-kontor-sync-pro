@@ -68,11 +68,12 @@ class Client {
 	/**
 	 * Page size used when walking the product catalogue.
 	 *
-	 * Sized so one page fits comfortably inside an Action Scheduler pass: saving 500
-	 * products took around 78 seconds, which is long enough to risk being cut short
-	 * on a slower host.
+	 * As large as the API allows. How much of a page one action *saves* is a separate
+	 * question with its own limit, ProductSync::PAGE_TIME_LIMIT: 2000 changed products
+	 * take around five minutes to write, which is where Action Scheduler gives up on
+	 * an action.
 	 */
-	const PRODUCT_PAGE_SIZE = 200;
+	const PRODUCT_PAGE_SIZE = self::MAX_PAGE_SIZE;
 
 	/**
 	 * Endpoint that returns one stored document.
